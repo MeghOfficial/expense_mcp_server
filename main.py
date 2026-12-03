@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import closing
 from datetime import datetime
@@ -9,8 +11,25 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "expenses.db"
 CATEGORIES_PATH = BASE_DIR / "categories.json"
+
+
+def _resolve_db_path() -> Path:
+    if env_path := os.getenv("DB_PATH"):
+        path = Path(env_path)
+    else:
+        try:
+            probe = BASE_DIR / ".write_test"
+            probe.touch()
+            probe.unlink()
+            path = BASE_DIR / "expenses.db"
+        except OSError:
+            path = Path(tempfile.gettempdir()) / "expenses.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+DB_PATH = _resolve_db_path()
 
 mcp = FastMCP("ExpenseTracker")
 _write_lock = threading.Lock()
