@@ -1,13 +1,12 @@
 import asyncio
 import json
 import os
-import sqlite3
 import tempfile
-import threading
-from contextlib import closing
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
+import aiosqlite
 from fastmcp import FastMCP
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -32,14 +31,9 @@ def _resolve_db_path() -> Path:
 DB_PATH = _resolve_db_path()
 
 mcp = FastMCP("ExpenseTracker")
-_write_lock = threading.Lock()
-
-
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+_write_lock = asyncio.Lock()
+_init_lock = asyncio.Lock()
+_db_initialized = False
 
 
 def validate_date(date_str: str) -> str:
@@ -56,34 +50,52 @@ def validate_amount(amount: float) -> float:
     return round(float(amount), 2)
 
 
-def init_db() -> None:
-    """Create expenses and credits tables if they don't exist."""
-    with closing(get_conn()) as conn, conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                date TEXT NOT NULL,
-                amount REAL NOT NULL,
-                category TEXT NOT NULL,
-                subcategory TEXT DEFAULT '',
-                note TEXT DEFAULT ''
+async def init_db() -> None:
+    """Create expenses and credits tables once if they don't exist."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    async with _init_lock:
+        if _db_initialized:
+            return
+        async with aiosqlite.connect(DB_PATH, timeout=30.0) as conn:
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    category TEXT NOT NULL,
+                    subcategory TEXT DEFAULT '',
+                    note TEXT DEFAULT ''
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS credits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    category TEXT NOT NULL,
+                    subcategory TEXT DEFAULT '',
+                    note TEXT DEFAULT ''
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date)"
             )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS credits (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                date TEXT NOT NULL,
-                amount REAL NOT NULL,
-                category TEXT NOT NULL,
-                subcategory TEXT DEFAULT '',
-                note TEXT DEFAULT ''
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_credits_date ON credits(date)"
             )
-        """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_credits_date ON credits(date)")
+            await conn.commit()
+        _db_initialized = True
 
 
-init_db()
+@asynccontextmanager
+async def get_db():
+    await init_db()
+    async with aiosqlite.connect(DB_PATH, timeout=30.0) as conn:
+        conn.row_factory = aiosqlite.Row
+        yield conn
 
 
 # ---------------------------------------------------------------- expenses --
@@ -100,16 +112,15 @@ async def add_expense(
     date = validate_date(date)
     amount = validate_amount(amount)
 
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute(
-                "INSERT INTO expenses (date, amount, category, subcategory, note) "
-                "VALUES (?,?,?,?,?)",
-                (date, amount, category, subcategory, note),
-            )
-            return {"status": "ok", "id": cur.lastrowid}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            "INSERT INTO expenses (date, amount, category, subcategory, note) "
+            "VALUES (?,?,?,?,?)",
+            (date, amount, category, subcategory, note),
+        ) as cur:
+            row_id = cur.lastrowid
+        await conn.commit()
+        return {"status": "ok", "id": row_id}
 
 
 @mcp.tool()
@@ -118,20 +129,17 @@ async def list_expenses(start_date: str, end_date: str) -> list[dict]:
     start_date = validate_date(start_date)
     end_date = validate_date(end_date)
 
-    def _run():
-        with closing(get_conn()) as conn:
-            cur = conn.execute(
-                """
-                SELECT id, date, amount, category, subcategory, note
-                FROM expenses
-                WHERE date BETWEEN ? AND ?
-                ORDER BY date ASC, id ASC
-                """,
-                (start_date, end_date),
-            )
-            return [dict(row) for row in cur.fetchall()]
-
-    return await asyncio.to_thread(_run)
+    async with get_db() as conn:
+        async with conn.execute(
+            """
+            SELECT id, date, amount, category, subcategory, note
+            FROM expenses
+            WHERE date BETWEEN ? AND ?
+            ORDER BY date ASC, id ASC
+            """,
+            (start_date, end_date),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
 
 
 @mcp.tool()
@@ -167,30 +175,30 @@ async def edit_expense(
 
     params.append(expense_id)
 
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute(
-                f"UPDATE expenses SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            if cur.rowcount:
-                return {"status": "ok", "id": expense_id}
-            return {"status": "error", "message": f"Expense with id {expense_id} not found"}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            f"UPDATE expenses SET {', '.join(updates)} WHERE id = ?",
+            params,
+        ) as cur:
+            updated = cur.rowcount
+        if updated:
+            await conn.commit()
+            return {"status": "ok", "id": expense_id}
+        return {"status": "error", "message": f"Expense with id {expense_id} not found"}
 
 
 @mcp.tool()
 async def delete_expense(expense_id: int) -> dict:
     """Delete an expense by its ID."""
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
-            if cur.rowcount:
-                return {"status": "ok", "id": expense_id}
-            return {"status": "error", "message": f"Expense with id {expense_id} not found"}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            "DELETE FROM expenses WHERE id = ?", (expense_id,)
+        ) as cur:
+            deleted = cur.rowcount
+        if deleted:
+            await conn.commit()
+            return {"status": "ok", "id": expense_id}
+        return {"status": "error", "message": f"Expense with id {expense_id} not found"}
 
 
 # ----------------------------------------------------------------- credits --
@@ -207,16 +215,15 @@ async def add_credit(
     date = validate_date(date)
     amount = validate_amount(amount)
 
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute(
-                "INSERT INTO credits (date, amount, category, subcategory, note) "
-                "VALUES (?,?,?,?,?)",
-                (date, amount, category, subcategory, note),
-            )
-            return {"status": "ok", "id": cur.lastrowid}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            "INSERT INTO credits (date, amount, category, subcategory, note) "
+            "VALUES (?,?,?,?,?)",
+            (date, amount, category, subcategory, note),
+        ) as cur:
+            row_id = cur.lastrowid
+        await conn.commit()
+        return {"status": "ok", "id": row_id}
 
 
 @mcp.tool()
@@ -225,20 +232,17 @@ async def list_credits(start_date: str, end_date: str) -> list[dict]:
     start_date = validate_date(start_date)
     end_date = validate_date(end_date)
 
-    def _run():
-        with closing(get_conn()) as conn:
-            cur = conn.execute(
-                """
-                SELECT id, date, amount, category, subcategory, note
-                FROM credits
-                WHERE date BETWEEN ? AND ?
-                ORDER BY date ASC, id ASC
-                """,
-                (start_date, end_date),
-            )
-            return [dict(row) for row in cur.fetchall()]
-
-    return await asyncio.to_thread(_run)
+    async with get_db() as conn:
+        async with conn.execute(
+            """
+            SELECT id, date, amount, category, subcategory, note
+            FROM credits
+            WHERE date BETWEEN ? AND ?
+            ORDER BY date ASC, id ASC
+            """,
+            (start_date, end_date),
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]
 
 
 @mcp.tool()
@@ -274,30 +278,30 @@ async def edit_credit(
 
     params.append(credit_id)
 
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute(
-                f"UPDATE credits SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            if cur.rowcount:
-                return {"status": "ok", "id": credit_id}
-            return {"status": "error", "message": f"Credit with id {credit_id} not found"}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            f"UPDATE credits SET {', '.join(updates)} WHERE id = ?",
+            params,
+        ) as cur:
+            updated = cur.rowcount
+        if updated:
+            await conn.commit()
+            return {"status": "ok", "id": credit_id}
+        return {"status": "error", "message": f"Credit with id {credit_id} not found"}
 
 
 @mcp.tool()
 async def delete_credit(credit_id: int) -> dict:
     """Delete a credit by its ID."""
-    def _run():
-        with _write_lock, closing(get_conn()) as conn, conn:
-            cur = conn.execute("DELETE FROM credits WHERE id = ?", (credit_id,))
-            if cur.rowcount:
-                return {"status": "ok", "id": credit_id}
-            return {"status": "error", "message": f"Credit with id {credit_id} not found"}
-
-    return await asyncio.to_thread(_run)
+    async with _write_lock, get_db() as conn:
+        async with conn.execute(
+            "DELETE FROM credits WHERE id = ?", (credit_id,)
+        ) as cur:
+            deleted = cur.rowcount
+        if deleted:
+            await conn.commit()
+            return {"status": "ok", "id": credit_id}
+        return {"status": "error", "message": f"Credit with id {credit_id} not found"}
 
 
 # --------------------------------------------------------------- summarise --
@@ -312,35 +316,37 @@ async def summarize(
     start_date = validate_date(start_date)
     end_date = validate_date(end_date)
 
-    def _run():
-        with closing(get_conn()) as conn:
-            query = """
-                SELECT category, ROUND(SUM(amount), 2) AS total_amount
-                FROM expenses
-                WHERE date BETWEEN ? AND ?
-            """
-            params: list = [start_date, end_date]
-            if category:
-                query += " AND category = ?"
-                params.append(category)
-            query += " GROUP BY category ORDER BY total_amount DESC"
-            by_category = [dict(row) for row in conn.execute(query, params).fetchall()]
+    async with get_db() as conn:
+        query = """
+            SELECT category, ROUND(SUM(amount), 2) AS total_amount
+            FROM expenses
+            WHERE date BETWEEN ? AND ?
+        """
+        params: list = [start_date, end_date]
+        if category:
+            query += " AND category = ?"
+            params.append(category)
+        query += " GROUP BY category ORDER BY total_amount DESC"
 
-            total_expenses = round(sum(item["total_amount"] for item in by_category), 2)
-            total_credits = conn.execute(
-                "SELECT COALESCE(ROUND(SUM(amount), 2), 0.0) "
-                "FROM credits WHERE date BETWEEN ? AND ?",
-                (start_date, end_date),
-            ).fetchone()[0]
+        async with conn.execute(query, params) as cur:
+            by_category = [dict(row) for row in await cur.fetchall()]
 
-            return {
-                "expenses_by_category": by_category,
-                "total_expenses": total_expenses,
-                "total_credits": total_credits,
-                "net_balance": round(total_credits - total_expenses, 2),
-            }
+        total_expenses = round(sum(item["total_amount"] for item in by_category), 2)
 
-    return await asyncio.to_thread(_run)
+        async with conn.execute(
+            "SELECT COALESCE(ROUND(SUM(amount), 2), 0.0) "
+            "FROM credits WHERE date BETWEEN ? AND ?",
+            (start_date, end_date),
+        ) as cur:
+            row = await cur.fetchone()
+            total_credits = row[0] if row else 0.0
+
+        return {
+            "expenses_by_category": by_category,
+            "total_expenses": total_expenses,
+            "total_credits": total_credits,
+            "net_balance": round(total_credits - total_expenses, 2),
+        }
 
 
 # --------------------------------------------------------------- resource --
@@ -357,6 +363,5 @@ async def categories() -> str:
 
 
 if __name__ == "__main__":
-    
     # mcp.run()
     mcp.run(transport="http", host="0.0.0.0", port=8000)
